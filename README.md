@@ -1,0 +1,90 @@
+# Encore — Event Ticket Booking
+
+Encore is a full-stack event discovery and ticket booking app. It pairs a responsive React single-page interface with a FastAPI REST API and persistent SQLite storage. Members can find upcoming events, book tickets, and manage cancellations; administrators can manage event listings and seat inventory.
+
+## Features
+
+- Email and password registration and login with signed bearer tokens.
+- Role-checked event administration and a command-line admin provisioning tool.
+- Search by event name, venue, category, date range, and price range.
+- Booking inventory updates, booking-time price snapshots, ownership checks, and seat restoration on eligible cancellations.
+- Responsive event discovery, booking history, and admin UI.
+- SQLite by default, with the option to use another SQLAlchemy database URL.
+
+## Requirements
+
+- Python 3.11 or newer.
+- Node.js 20 or newer and npm.
+
+## Run locally
+
+### Backend
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+Copy-Item .env.example .env
+uvicorn app.main:app --reload
+```
+
+The API is available at `http://localhost:8000`; interactive API docs are at `http://localhost:8000/docs`. SQLite creates `tickets.db` in the project directory on first run. Set a unique `JWT_SECRET` in `.env` before using the app beyond local development.
+
+Create the first administrator in another terminal. Use a unique password and keep it private:
+
+```powershell
+python -m app.seed_admin --name "Event Admin" --email admin@example.com --password "change-this-password"
+```
+
+Public registration always creates a regular member account. To configure another database, set `DATABASE_URL` to a SQLAlchemy URL before starting the API.
+
+### Frontend
+
+```powershell
+npm install
+npm run dev
+```
+
+Open `http://localhost:5173`. The frontend expects the API at `http://localhost:8000/api`. Set `VITE_API_URL` if the API uses a different origin, and set `FRONTEND_ORIGIN` on the backend to the frontend's origin for CORS.
+
+## API overview
+
+All event and booking routes require `Authorization: Bearer <token>`. Event writes and seat changes additionally require an admin role.
+
+| Method | Route | Purpose |
+|---|---|---|
+| POST | `/api/auth/register` | Register a member |
+| POST | `/api/auth/login` | Log in |
+| GET | `/api/events` | List upcoming events |
+| GET | `/api/events/search` | Filter with `name`, `venue`, `category`, `date_from`, `date_to`, `min_price`, and `max_price` |
+| POST / PUT / DELETE | `/api/events` or `/api/events/{id}` | Admin event management |
+| POST | `/api/events/{id}/book` | Book `{ "tickets": 2 }` |
+| POST | `/api/events/{id}/add-seats` | Admin adds `{ "seats": 50 }` |
+| GET | `/api/bookings/me` | View the current member's bookings |
+| POST | `/api/bookings/{id}/cancel` | Cancel an eligible owned booking |
+
+Errors use clear HTTP status codes and JSON `detail` messages. A booking is rejected if its event has started or its requested inventory is unavailable; cancellation is allowed only once, by its owner, before the event starts.
+
+## Tests
+
+Run the backend acceptance suite:
+
+```powershell
+python -m pytest -q
+```
+
+Latest report: **9 passed**. The suite resets its SQLite schema between tests and covers authentication, admin-only operations, unique event codes, filtering, price snapshots, ticket validation and inventory, past-event rejection, cancellation ownership, duplicate cancellation, and seat restoration.
+
+## Screenshots
+
+The logged-out landing page introduces Encore. Create a member account for event discovery and My Tickets; administrator accounts also see event controls. Screenshots are not included in this workspace copy: the browser access host was unavailable and local API port binding was denied during this session, so the running application could not be captured end to end.
+
+## My AI Usage
+
+I used **ChatGPT (Codex)** during this assessment to help scaffold the FastAPI and React application, shape acceptance tests around the stated business rules, implement API and interface code, and prepare setup documentation. The assistant also helped identify that allowing a user to choose an admin role during public registration would be unsafe, so administrator provisioning is kept to a local command-line tool.
+
+I reviewed and ran the backend tests after implementation. AI assistance made it faster to establish the project structure and explore the required edge cases; I remain responsible for reviewing the code, testing the application, and explaining the design and trade-offs. The conversation record for this assessment is stored in `prompts/`.
+
+## Git workflow
+
+This repository was initialized for this kata after receiving the assessment. Backend tests were authored and run before the API implementation (red on the missing app, then green after implementation). Keep future changes small and commit each test-first behavior with a descriptive message and an AI co-author trailer when AI assistance was used.
