@@ -110,3 +110,11 @@ def test_search_and_add_seats(client):
     results = client.get("/api/events/search?name=Summer&category=concert&min_price=20&max_price=30", headers=auth(admin))
     assert [item["id"] for item in results.json()] == [event["id"]]
     assert client.post(f"/api/events/{event['id']}/add-seats", headers=auth(admin), json={"seats": 5}).json()["seats_available"] == 25
+
+
+def test_event_times_are_stored_and_returned_as_utc(client):
+    admin = register(client, "admin@example.com", "admin")
+    event = create_event(client, admin, starts_at="2030-01-01T10:00:00+05:30").json()
+    returned = datetime.fromisoformat(event["starts_at"])
+    assert returned.utcoffset() == timedelta(0)
+    assert returned.hour == 4 and returned.minute == 30

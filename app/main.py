@@ -9,7 +9,7 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy import update
@@ -41,6 +41,13 @@ class EventIn(BaseModel):
     seats_available: int = Field(ge=0)
     description: str = ""
 
+    @field_validator("starts_at")
+    @classmethod
+    def normalize_start_time(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+
 class BookingIn(BaseModel):
     tickets: int = Field(ge=1, strict=True)
 
@@ -59,6 +66,11 @@ class EventOut(BaseModel):
     seats_available: int
     description: str
 
+    @field_validator("starts_at")
+    @classmethod
+    def mark_utc(cls, value: datetime) -> datetime:
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
 class BookingOut(BaseModel):
     id: int
     event_id: int
@@ -70,6 +82,11 @@ class BookingOut(BaseModel):
     total_price: float
     booked_at: datetime
     status: str
+
+    @field_validator("starts_at")
+    @classmethod
+    def mark_utc(cls, value: datetime) -> datetime:
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
 def db_session():
     db = SessionLocal()
@@ -164,8 +181,12 @@ def search_events(db: Db, user: UserDep, name: str | None = None, venue: str | N
     for field, value in ((Event.name, name), (Event.venue, venue), (Event.category, category)):
         if value:
             query = query.filter(field.ilike(f"%{value}%"))
-    if date_from: query = query.filter(Event.starts_at >= date_from.replace(tzinfo=None))
-    if date_to: query = query.filter(Event.starts_at <= date_to.replace(tzinfo=None))
+    if date_from:
+        date_from = date_from.astimezone(timezone.utc).replace(tzinfo=None) if date_from.tzinfo else date_from
+        query = query.filter(Event.starts_at >= date_from)
+    if date_to:
+        date_to = date_to.astimezone(timezone.utc).replace(tzinfo=None) if date_to.tzinfo else date_to
+        query = query.filter(Event.starts_at <= date_to)
     if min_price is not None: query = query.filter(Event.price >= min_price)
     if max_price is not None: query = query.filter(Event.price <= max_price)
     return query.order_by(Event.starts_at).all()

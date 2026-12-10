@@ -73,7 +73,7 @@ Run the backend acceptance suite:
 python -m pytest -q
 ```
 
-Latest report: **9 passed**. The suite resets its SQLite schema between tests and covers authentication, admin-only operations, unique event codes, filtering, price snapshots, ticket validation and inventory, past-event rejection, cancellation ownership, duplicate cancellation, and seat restoration.
+Latest report: **10 passed**. The suite resets its SQLite schema between tests and covers authentication, admin-only operations, unique event codes, filtering, UTC date handling, price snapshots, ticket validation and inventory, past-event rejection, cancellation ownership, duplicate cancellation, and seat restoration.
 
 ## Screenshots
 
