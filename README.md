@@ -88,3 +88,18 @@ The assistant ran the backend tests and production build after implementation. A
 ## Git workflow
 
 This repository was initialized for this kata after receiving the assessment. Backend tests were authored and run before the API implementation (red on the missing app, then green after implementation). Keep future changes small and commit each test-first behavior with a descriptive message and an AI co-author trailer when AI assistance was used.
+
+## Submission follow-through
+
+- Capture screenshots of the landing page, event discovery, member bookings, and admin event tools after the app can be opened with the API available. They are not included in this workspace copy.
+- `prompts/chatgpt-session.txt` contains the visible messages reconstructed for this session because no chat export was available. Replace it with the tool's verbatim export if one becomes available; do not treat this reconstruction as a native export.
+- A complete Git bundle is included as `encore-assessment.bundle`; a public remote and live deployment are optional follow-up work.
+
+## Production upgrade roadmap
+
+1. Move from local SQLite to managed PostgreSQL and add Alembic migrations, backups, and restore checks.
+2. Add browser-based end-to-end tests for registration, booking, cancellation, and admin workflows; capture the required screenshots in the same pass.
+3. Expand the event filter UI to expose venue, date range, and price range, which are already supported by the search API.
+4. Add account verification, password reset, rate limits, audit logs, and a secrets manager. Replace the development JWT fallback and the admin CLI's visible password argument with secure configuration and hidden input.
+5. Add payment-provider checkout with idempotent payment records, refund rules, and booking expiry; add email confirmations and QR-code tickets after payment is successful.
+6. Add CI for backend and frontend checks, a Docker setup, structured logs, health checks, and monitored deployment.
