@@ -81,9 +81,9 @@ The logged-out landing page introduces Encore. Create a member account for event
 
 ## My AI Usage
 
-I used **ChatGPT (Codex)** during this assessment to help scaffold the FastAPI and React application, shape acceptance tests around the stated business rules, implement API and interface code, and prepare setup documentation. The assistant also helped identify that allowing a user to choose an admin role during public registration would be unsafe, so administrator provisioning is kept to a local command-line tool.
+**ChatGPT (Codex)** was used during this assessment to scaffold the FastAPI and React application, shape acceptance tests around the stated business rules, implement API and interface code, and prepare setup documentation. It also identified that letting a user choose an admin role during public registration would be unsafe, so administrator provisioning is kept to a local command-line tool.
 
-I reviewed and ran the backend tests after implementation. AI assistance made it faster to establish the project structure and explore the required edge cases; I remain responsible for reviewing the code, testing the application, and explaining the design and trade-offs. The conversation record for this assessment is stored in `prompts/`.
+The assistant ran the backend tests and production build after implementation. AI assistance made it faster to establish the project structure and explore edge cases, but generated code still needed acceptance checks and security review. The browser could not be reached for visual review in this environment. The available conversation record for this assessment is in `prompts/`; the chat client did not expose a direct history export.
 
 ## Git workflow
 
