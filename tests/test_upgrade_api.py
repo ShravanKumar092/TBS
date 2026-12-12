@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.database import Base, SessionLocal, engine
 from app.main import app
-from app.models import ActionToken, AuditLog, Event, Notification, Payment, Ticket
+from app.models import ActionToken, AuditLog, Booking, Event, Notification, Payment, Ticket, User, WebhookEvent
 from test_api import auth, create_event, event_payload, register
 
 @pytest.fixture(autouse=True)
@@ -85,3 +85,111 @@ def test_admin_event_write_is_audited():
         with SessionLocal() as db:
             log = db.query(AuditLog).filter(AuditLog.action == "event.created").one()
             assert log.entity_id == str(created.json()["id"])
+
+
+def test_stripe_checkout_reserves_seats_until_verified_webhook_then_issues_tickets(monkeypatch):
+    from app import main
+
+    monkeypatch.setenv("PAYMENTS_MODE", "stripe")
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_for_unit_test")
+    with TestClient(app) as client:
+        admin = register(client, "stripe-admin@example.com", "admin")
+        user = register(client, "stripe-member@example.com")
+        event = create_event(client, admin, code="STRIPE-1").json()
+        monkeypatch.setattr(main, "create_checkout_session", lambda **kwargs: {"id": "cs_test_one", "url": "https://checkout.stripe.test/session", "payment_intent": "pi_test_one", "expires_at": int((datetime.now(timezone.utc) + timedelta(minutes=30)).timestamp())})
+        response = client.post(f"/api/events/{event['id']}/checkout", headers={**auth(user), "Idempotency-Key": "stripe-checkout-1"}, json={"tickets": 2})
+        assert response.status_code == 201
+        checkout = response.json()
+        assert checkout["checkout_url"] == "https://checkout.stripe.test/session"
+        with SessionLocal() as db:
+            booking = db.query(Booking).one()
+            assert booking.status == "pending_payment"
+            assert booking.event.seats_available == 18
+            assert db.query(Ticket).count() == 0
+            assert db.query(Payment).one().status == "pending"
+
+        event_payload = {"id": "evt_checkout_paid_1", "type": "checkout.session.completed", "data": {"object": {"id": "cs_test_one", "payment_intent": "pi_test_one", "payment_status": "paid", "amount_total": 5000, "currency": "usd", "metadata": {"booking_id": str(checkout["booking_id"])}}}}
+        monkeypatch.setattr(main, "verify_stripe_event", lambda payload, signature: event_payload)
+        first = client.post("/api/payments/stripe/webhook", content=b"signed-body", headers={"Stripe-Signature": "unit-test-signature"})
+        duplicate = client.post("/api/payments/stripe/webhook", content=b"signed-body", headers={"Stripe-Signature": "unit-test-signature"})
+        assert first.status_code == duplicate.status_code == 200
+        assert first.json()["processed"] is True and duplicate.json()["duplicate"] is True
+        with SessionLocal() as db:
+            booking = db.query(Booking).one()
+            assert booking.status == "confirmed"
+            assert db.query(Payment).one().status == "paid"
+            assert db.query(Ticket).count() == 2
+            assert db.query(WebhookEvent).count() == 1
+
+
+def test_stripe_cancellation_refunds_and_releases_inventory(monkeypatch):
+    from app import main
+
+    monkeypatch.setenv("PAYMENTS_MODE", "stripe")
+    with TestClient(app) as client:
+        admin = register(client, "refund-admin@example.com", "admin")
+        user = register(client, "refund-member@example.com")
+        event = create_event(client, admin, code="REFUND-1").json()
+        with SessionLocal() as db:
+            user_id = db.query(User).filter(User.email == "refund-member@example.com").one().id
+            booking = Booking(user_id=user_id, event_id=event["id"], tickets=1, total_price=event["price"], booked_at=datetime.now(timezone.utc).replace(tzinfo=None), status="confirmed")
+            db.add(booking)
+            db.flush()
+            db.add(Payment(booking_id=booking.id, provider="stripe", provider_reference="cs_refund", payment_intent_reference="pi_refund", amount=booking.total_price, status="paid", created_at=datetime.now(timezone.utc).replace(tzinfo=None)))
+            db.execute(Event.__table__.update().where(Event.id == event["id"]).values(seats_available=19))
+            db.commit()
+            booking_id = booking.id
+        monkeypatch.setattr(main, "create_stripe_refund", lambda **kwargs: {"id": "re_test_one", "status": "succeeded"})
+        response = client.post(f"/api/bookings/{booking_id}/cancel", headers=auth(user))
+        assert response.status_code == 200
+        with SessionLocal() as db:
+            assert db.get(Booking, booking_id).status == "cancelled"
+            assert db.query(Payment).one().status == "refunded"
+            assert db.query(Payment).one().refund_reference == "re_test_one"
+            assert db.get(Event, event["id"]).seats_available == 20
+
+
+def test_stripe_expired_checkout_returns_reserved_seats(monkeypatch):
+    from app.booking_expiry_worker import expire_pending_bookings
+
+    with TestClient(app) as client:
+        admin = register(client, "expiry-admin@example.com", "admin")
+        user = register(client, "expiry-member@example.com")
+        event = create_event(client, admin, code="EXPIRY-1").json()
+        with SessionLocal() as db:
+            user_id = db.query(User).filter(User.email == "expiry-member@example.com").one().id
+            booking = Booking(user_id=user_id, event_id=event["id"], tickets=3, total_price=event["price"] * 3, booked_at=datetime.now(timezone.utc).replace(tzinfo=None), status="pending_payment", payment_expires_at=datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1))
+            db.add(booking)
+            db.flush()
+            db.add(Payment(booking_id=booking.id, provider="stripe", provider_reference="cs_expired", amount=booking.total_price, status="pending", created_at=datetime.now(timezone.utc).replace(tzinfo=None)))
+            db.execute(Event.__table__.update().where(Event.id == event["id"]).values(seats_available=17))
+            db.commit()
+        assert expire_pending_bookings() == 1
+        with SessionLocal() as db:
+            assert db.query(Booking).one().status == "expired"
+            assert db.query(Payment).one().status == "expired"
+            assert db.get(Event, event["id"]).seats_available == 20
+
+
+def test_stripe_webhook_rejects_an_invalid_signature(monkeypatch):
+    monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", "whsec_test_secret")
+    with TestClient(app) as client:
+        response = client.post("/api/payments/stripe/webhook", content=b"{}", headers={"Stripe-Signature": "t=1,v1=invalid"})
+        assert response.status_code == 400
+
+
+def test_sqlite_database_backup_can_be_restored_and_checked(tmp_path):
+    import sqlite3
+    from app.database_backup import backup_database
+    from app.database_restore_check import verify_sqlite_restore
+
+    source = tmp_path / "source.db"
+    backup = tmp_path / "encore-test-backup.db"
+    with sqlite3.connect(source) as db:
+        db.execute("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)")
+        db.execute("INSERT INTO alembic_version VALUES ('test_revision')")
+        db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL)")
+        db.execute("INSERT INTO users(email) VALUES ('backup@example.com')")
+    digest = backup_database(f"sqlite:///{source.as_posix()}", backup)
+    assert len(digest) == 64
+    assert verify_sqlite_restore(backup) == "schema=test_revision, integrity=ok"

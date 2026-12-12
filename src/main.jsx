@@ -26,6 +26,7 @@ function App() {
   const [session, setSession] = useState(() => JSON.parse(localStorage.getItem('encore-session') || 'null'))
   const [events, setEvents] = useState([])
   const [bookings, setBookings] = useState([])
+  const [paymentMode, setPaymentMode] = useState('demo')
   const [search, setSearch] = useState('')
   const [category, setCategory] = useState('All events')
   const [venue, setVenue] = useState('')
@@ -58,15 +59,25 @@ function App() {
   }
   async function loadBookings() { if (session) try { setBookings(await request('/bookings/me', session.access_token)) } catch (e) { setError(e.message) } }
   useEffect(() => { const t = setTimeout(loadEvents, 180); return () => clearTimeout(t) }, [session, search, category, venue, minPrice, maxPrice, dateFrom, dateTo])
+  useEffect(() => { request('/config', null).then(value => setPaymentMode(value.payments_mode)).catch(() => setPaymentMode('demo')) }, [])
   useEffect(() => { if (page === 'bookings') loadBookings() }, [page, session])
   useEffect(() => { if (toast) { const t = setTimeout(() => setToast(''), 2800); return () => clearTimeout(t) } }, [toast])
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
     const verifyToken = params.get('verify')
     const resetToken = params.get('reset')
+    const checkoutSession = params.get('session_id')
+    const paymentState = params.get('payment')
     if (verifyToken) request('/auth/verify-email', null, { method: 'POST', body: JSON.stringify({ token: verifyToken }) }).then(() => setToast('Email verified · you can log in')).catch(e => setError(e.message))
     if (resetToken) setModal({ type: 'auth', mode: 'reset', resetToken })
-    if (verifyToken || resetToken) window.history.replaceState({}, '', window.location.pathname)
+    if (paymentState === 'cancelled') setToast('Checkout was cancelled. Its seats will be released when the reservation expires.')
+    if (checkoutSession && session?.access_token) {
+      setPage('bookings')
+      request(`/payments/checkout-result?session_id=${encodeURIComponent(checkoutSession)}`, session.access_token)
+        .then(result => { setToast(result.payment_status === 'paid' ? 'Payment confirmed · your tickets are ready' : 'Payment is processing. Your tickets will appear after confirmation'); loadBookings() })
+        .catch(e => setError(e.message))
+    }
+    if (verifyToken || resetToken || checkoutSession || paymentState) window.history.replaceState({}, '', window.location.pathname)
   }, [])
 
   const featured = useMemo(() => events[0], [events])
@@ -92,7 +103,12 @@ function App() {
     } catch (e) { setError(e.message) }
   }
   async function book(event, tickets, idempotencyKey) {
-    try { await request(`/events/${event.id}/book`, session.access_token, { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify({ tickets }) }); setToast(`${tickets} ${tickets === 1 ? 'ticket' : 'tickets'} secured for ${event.name}`); setModal(null); await loadEvents(); if (page === 'bookings') await loadBookings() }
+    try {
+      const path = paymentMode === 'stripe' ? `/events/${event.id}/checkout` : `/events/${event.id}/book`
+      const result = await request(path, session.access_token, { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify({ tickets }) })
+      if (result.checkout_url) { window.location.assign(result.checkout_url); return }
+      setToast(`${tickets} ${tickets === 1 ? 'ticket' : 'tickets'} secured for ${event.name}`); setModal(null); await loadEvents(); if (page === 'bookings') await loadBookings()
+    }
     catch (e) { setError(e.message) }
   }
   async function cancel(booking) {

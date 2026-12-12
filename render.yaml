@@ -1,0 +1,61 @@
+services:
+  - type: web
+    name: encore-ticket-booking-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile.api
+    healthCheckPath: /health/ready
+    envVars: &api_env
+      - key: ENVIRONMENT
+        value: production
+      - key: JWT_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: encore-ticket-booking-db
+          property: connectionString
+      - key: FRONTEND_ORIGINS
+        sync: false
+      - key: FRONTEND_PUBLIC_URL
+        sync: false
+      - key: EMAIL_DELIVERY
+        value: smtp
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      - key: PAYMENTS_MODE
+        value: stripe
+      - key: PAYMENT_CURRENCY
+        value: usd
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+
+  - type: worker
+    name: encore-ticket-booking-operations
+    runtime: docker
+    dockerfilePath: ./Dockerfile.api
+    dockerCommand: python -m app.operations_worker
+    envVars: *api_env
+
+  - type: web
+    name: encore-ticket-booking
+    runtime: static
+    buildCommand: npm ci && npm run build
+    staticPublishPath: ./dist
+    envVars:
+      - key: VITE_API_URL
+        sync: false
+
+databases:
+  - name: encore-ticket-booking-db
+    databaseName: encore
+    user: encore
+    postgresMajorVersion: "16"

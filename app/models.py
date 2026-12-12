@@ -34,6 +34,7 @@ class Booking(Base):
     booked_at = Column(DateTime(timezone=True), nullable=False)
     status = Column(String(20), default="confirmed", nullable=False)
     idempotency_key = Column(String(120), unique=True, nullable=True)
+    payment_expires_at = Column(DateTime(timezone=True), nullable=True)
     user = relationship("User")
     event = relationship("Event")
     payment = relationship("Payment", uselist=False, back_populates="booking", cascade="all, delete-orphan")
@@ -44,7 +45,11 @@ class Payment(Base):
     id = Column(Integer, primary_key=True)
     booking_id = Column(Integer, ForeignKey("bookings.id"), unique=True, nullable=False)
     provider = Column(String(30), nullable=False, default="demo")
-    provider_reference = Column(String(100), unique=True, nullable=False)
+    provider_reference = Column(String(100), unique=True, nullable=True)
+    payment_intent_reference = Column(String(100), unique=True, nullable=True)
+    refund_reference = Column(String(100), unique=True, nullable=True)
+    checkout_url = Column(Text, nullable=True)
+    currency = Column(String(3), nullable=False, default="usd")
     amount = Column(Float, nullable=False)
     status = Column(String(30), nullable=False, default="demo_paid")
     created_at = Column(DateTime(timezone=True), nullable=False)
@@ -95,4 +100,11 @@ class ActionToken(Base):
     token_hash = Column(String(64), unique=True, nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=False)
     used_at = Column(DateTime(timezone=True), nullable=True)
+
+class WebhookEvent(Base):
+    __tablename__ = "webhook_events"
+    id = Column(Integer, primary_key=True)
+    provider_event_id = Column(String(120), unique=True, nullable=False)
+    event_type = Column(String(120), nullable=False)
+    processed_at = Column(DateTime(timezone=True), nullable=False)
 

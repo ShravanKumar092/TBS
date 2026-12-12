@@ -8,6 +8,7 @@ import secrets
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
@@ -20,7 +21,8 @@ import qrcode
 import qrcode.image.svg
 
 from .database import Base, SessionLocal, engine
-from .models import ActionToken, AuditLog, AuthAttempt, Booking, Event, Notification, Payment, Ticket, User
+from .models import ActionToken, AuditLog, AuthAttempt, Booking, Event, Notification, Payment, Ticket, User, WebhookEvent
+from .payments import create_checkout_session, create_stripe_refund, verify_stripe_event
 
 app = FastAPI(title="Encore — Event Ticket Booking API", version="1.0.0")
 origins = [value.strip() for value in os.getenv("FRONTEND_ORIGINS", os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")).split(",") if value.strip()]
@@ -31,6 +33,13 @@ if ENVIRONMENT == "production" and (not configured_secret or len(configured_secr
     raise RuntimeError("Production requires a JWT_SECRET of at least 32 characters")
 SECRET = configured_secret or "development-secret-change-me"
 logger = logging.getLogger("encore.api")
+if ENVIRONMENT == "production":
+    if os.getenv("PAYMENTS_MODE", "demo") != "stripe" or not os.getenv("STRIPE_SECRET_KEY") or not os.getenv("STRIPE_WEBHOOK_SECRET"):
+        raise RuntimeError("Production requires Stripe checkout mode and both Stripe secrets")
+    if os.getenv("EMAIL_DELIVERY") != "smtp" or not os.getenv("SMTP_HOST") or not os.getenv("SMTP_FROM"):
+        raise RuntimeError("Production requires SMTP notification delivery")
+    if not os.getenv("FRONTEND_PUBLIC_URL", "").startswith("https://"):
+        raise RuntimeError("Production requires an HTTPS FRONTEND_PUBLIC_URL")
 
 @app.middleware("http")
 async def request_logging(request: Request, call_next):
@@ -54,6 +63,13 @@ def health_ready():
     except Exception:
         logger.exception("Database readiness check failed")
         raise HTTPException(503, "Database unavailable")
+
+@app.get("/api/config")
+def public_config():
+    payments_mode = os.getenv("PAYMENTS_MODE", "demo")
+    if payments_mode == "stripe" and os.getenv("STRIPE_SECRET_KEY"):
+        return {"payments_mode": "stripe"}
+    return {"payments_mode": "demo"}
 
 class RegisterIn(BaseModel):
     name: str = Field(min_length=2, max_length=120)
@@ -92,6 +108,12 @@ class EventIn(BaseModel):
 
 class BookingIn(BaseModel):
     tickets: int = Field(ge=1, strict=True)
+
+class CheckoutOut(BaseModel):
+    booking_id: int
+    status: str
+    checkout_url: str | None
+    expires_at: datetime | None
 
 class SeatsIn(BaseModel):
     seats: int = Field(ge=1, strict=True)
@@ -350,6 +372,177 @@ def delete_event(event_id: int, db: Db, admin: AdminDep):
     db.delete(event); db.commit()
     return Response(status_code=204)
 
+def release_pending_booking(db: Session, booking: Booking, payment: Payment, status: str):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    released = db.execute(update(Booking).where(Booking.id == booking.id, Booking.status == "pending_payment").values(status=status, payment_expires_at=None))
+    if released.rowcount:
+        db.execute(update(Event).where(Event.id == booking.event_id).values(seats_available=Event.seats_available + booking.tickets))
+        payment.status = "expired" if status == "expired" else "failed"
+
+def checkout_result(booking: Booking, payment: Payment):
+    return CheckoutOut(booking_id=booking.id, status=booking.status, checkout_url=payment.checkout_url,
+                       expires_at=booking.payment_expires_at)
+
+@app.post("/api/events/{event_id}/checkout", response_model=CheckoutOut, status_code=201)
+def checkout_event(event_id: int, body: BookingIn, db: Db, user: UserDep,
+                   idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None):
+    if os.getenv("PAYMENTS_MODE", "demo") != "stripe":
+        raise HTTPException(409, "Stripe checkout is not enabled")
+    if not os.getenv("STRIPE_SECRET_KEY"):
+        raise HTTPException(503, "Stripe payments are not configured")
+    currency = os.getenv("PAYMENT_CURRENCY", "usd").lower()
+    if currency != "usd":
+        raise HTTPException(503, "This checkout currently supports USD only")
+    key = (idempotency_key or str(uuid.uuid4()))[:120]
+    existing = db.query(Booking).filter(Booking.idempotency_key == key).first()
+    if existing:
+        if existing.user_id != user.id or existing.event_id != event_id or existing.tickets != body.tickets:
+            raise HTTPException(409, "Idempotency key was already used for a different booking")
+        if existing.status != "pending_payment":
+            raise HTTPException(409, "This checkout has already been completed or expired")
+        payment = existing.payment
+        if payment and payment.checkout_url:
+            return checkout_result(existing, payment)
+        booking = existing
+        event = existing.event
+    else:
+        event = db.get(Event, event_id)
+        if not event: raise HTTPException(404, "Event not found")
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        if event.starts_at <= now: raise HTTPException(409, "This event has already started")
+        inventory = db.execute(update(Event).where(Event.id == event_id, Event.starts_at > now, Event.seats_available >= body.tickets).values(seats_available=Event.seats_available - body.tickets))
+        if inventory.rowcount != 1: raise HTTPException(409, "Not enough seats available or event has already started")
+        expires = now + timedelta(minutes=30)
+        unit_amount = Decimal(str(event.price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        booking = Booking(user_id=user.id, event_id=event.id, tickets=body.tickets,
+                          total_price=float(unit_amount * body.tickets), booked_at=now,
+                          status="pending_payment", idempotency_key=key, payment_expires_at=expires)
+        db.add(booking); db.flush()
+        payment = Payment(booking_id=booking.id, provider="stripe", amount=booking.total_price,
+                          currency=currency, status="pending", created_at=now)
+        db.add(payment)
+        record_audit(db, user, "booking.checkout_started", "booking", booking.id, {"event_id": event.id, "tickets": body.tickets})
+        db.commit(); db.refresh(booking); db.refresh(payment)
+
+    amount_cents = int((Decimal(str(booking.total_price)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    base_url = os.getenv("FRONTEND_PUBLIC_URL", "http://localhost:5173").rstrip("/")
+    expiry = booking.payment_expires_at or datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=30)
+    try:
+        session = create_checkout_session(
+            booking_id=booking.id, event_name=event.name, tickets=booking.tickets,
+            amount_cents=amount_cents, currency=currency, customer_email=user.email,
+            success_url=f"{base_url}/?payment=success&session_id={{CHECKOUT_SESSION_ID}}",
+            cancel_url=f"{base_url}/?payment=cancelled&booking_id={booking.id}",
+            expires_at=int(expiry.replace(tzinfo=timezone.utc).timestamp()), idempotency_key=key,
+        )
+    except Exception:
+        logger.exception("Stripe checkout session creation failed", extra={"booking_id": booking.id})
+        release_pending_booking(db, booking, payment, "cancelled")
+        db.commit()
+        raise HTTPException(502, "Could not start checkout. Please try again.")
+    payment.provider_reference = session["id"]
+    payment.checkout_url = session["url"]
+    payment.payment_intent_reference = session.get("payment_intent")
+    db.commit(); db.refresh(booking); db.refresh(payment)
+    return checkout_result(booking, payment)
+
+def _event_value(obj, key, default=None):
+    if isinstance(obj, dict): return obj.get(key, default)
+    return getattr(obj, key, default)
+
+def _fulfill_paid_booking(db: Session, booking: Booking, payment: Payment, stripe_object):
+    payment.payment_intent_reference = _event_value(stripe_object, "payment_intent") or payment.payment_intent_reference
+    payment.status = "paid"
+    expected_cents = int((Decimal(str(payment.amount)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    actual_cents = _event_value(stripe_object, "amount_total")
+    actual_currency = _event_value(stripe_object, "currency")
+    if actual_cents is None or int(actual_cents) != expected_cents or str(actual_currency).lower() != payment.currency.lower():
+        payment.status = "refund_required"
+        return False
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if booking.status == "confirmed":
+        return True
+    if booking.status != "pending_payment":
+        return False
+    if booking.payment_expires_at and booking.payment_expires_at <= now:
+        return False
+    event = db.get(Event, booking.event_id)
+    if not event or event.starts_at <= now:
+        return False
+    booking.status = "confirmed"
+    booking.payment_expires_at = None
+    for _ in range(booking.tickets):
+        db.add(Ticket(booking_id=booking.id, code=secrets.token_urlsafe(24), status="valid"))
+    record_audit(db, booking.user, "booking.payment_succeeded", "booking", booking.id, {"provider": "stripe", "payment_reference": payment.provider_reference})
+    queue_notification(db, booking.user_id, "booking.confirmed", {"booking_id": booking.id, "event_name": event.name, "tickets": booking.tickets})
+    return True
+
+@app.post("/api/payments/stripe/webhook")
+async def stripe_webhook(request: Request, db: Db, signature: Annotated[str | None, Header(alias="Stripe-Signature")] = None):
+    if not signature: raise HTTPException(400, "Stripe-Signature header is required")
+    try:
+        event = verify_stripe_event(await request.body(), signature)
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc))
+    except Exception:
+        raise HTTPException(400, "Invalid Stripe webhook signature or payload")
+    event_id = _event_value(event, "id")
+    event_type = _event_value(event, "type", "")
+    existing_event = db.query(WebhookEvent).filter(WebhookEvent.provider_event_id == event_id).first()
+    if existing_event: return {"received": True, "duplicate": True}
+    data = _event_value(event, "data", {})
+    stripe_object = _event_value(data, "object", {})
+    db.add(WebhookEvent(provider_event_id=event_id, event_type=event_type, processed_at=datetime.now(timezone.utc).replace(tzinfo=None)))
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        return {"received": True, "duplicate": True}
+
+    session_id = _event_value(stripe_object, "id")
+    metadata = _event_value(stripe_object, "metadata", {}) or {}
+    booking_id = _event_value(metadata, "booking_id")
+    payment = db.query(Payment).filter(Payment.provider == "stripe", Payment.provider_reference == session_id).first() if session_id else None
+    if payment is None and booking_id:
+        payment = db.query(Payment).filter(Payment.provider == "stripe", Payment.booking_id == int(booking_id)).first()
+    booking = db.get(Booking, payment.booking_id) if payment else None
+    late_payment = None
+    if payment and booking:
+        if event_type in ("checkout.session.completed", "checkout.session.async_payment_succeeded"):
+            if _event_value(stripe_object, "payment_status") == "paid":
+                fulfilled = _fulfill_paid_booking(db, booking, payment, stripe_object)
+                if not fulfilled:
+                    payment.status = "refund_required"
+                    late_payment = (payment.payment_intent_reference, booking.id)
+        elif event_type in ("checkout.session.expired", "checkout.session.async_payment_failed"):
+            release_pending_booking(db, booking, payment, "expired")
+        elif event_type == "refund.updated":
+            refund_status = _event_value(stripe_object, "status")
+            payment.refund_reference = _event_value(stripe_object, "id") or payment.refund_reference
+            payment.status = "refunded" if refund_status == "succeeded" else "refund_failed" if refund_status == "failed" else "refund_pending"
+        elif event_type == "refund.failed":
+            payment.status = "refund_failed"
+    db.commit()
+    if late_payment and late_payment[0]:
+        try:
+            refund = create_stripe_refund(payment_intent=late_payment[0], booking_id=late_payment[1], idempotency_key=f"late-payment-{late_payment[1]}")
+            payment.refund_reference = refund["id"]
+            payment.status = "refunded" if refund["status"] == "succeeded" else "refund_pending"
+            db.commit()
+        except Exception:
+            logger.exception("Refund for late Stripe payment failed", extra={"booking_id": late_payment[1]})
+    return {"received": True, "processed": True}
+
+@app.get("/api/payments/checkout-result")
+def checkout_result_for_user(session_id: str, db: Db, user: UserDep):
+    payment = db.query(Payment).filter(Payment.provider == "stripe", Payment.provider_reference == session_id).first()
+    if not payment:
+        raise HTTPException(404, "Checkout session not found")
+    booking = db.get(Booking, payment.booking_id)
+    if not booking or booking.user_id != user.id:
+        raise HTTPException(404, "Checkout session not found")
+    return {"booking_id": booking.id, "booking_status": booking.status, "payment_status": payment.status}
+
 @app.post("/api/events/{event_id}/book", response_model=BookingOut, status_code=201)
 def book_event(event_id: int, body: BookingIn, db: Db, user: UserDep, idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None):
     if idempotency_key:
@@ -363,7 +556,7 @@ def book_event(event_id: int, body: BookingIn, db: Db, user: UserDep, idempotenc
     if event.starts_at <= datetime.now(timezone.utc).replace(tzinfo=None): raise HTTPException(409, "This event has already started")
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     if os.getenv("PAYMENTS_MODE", "demo") != "demo":
-        raise HTTPException(503, "No live payment provider is configured; demo mode is required for bookings")
+        raise HTTPException(409, "Use the checkout endpoint to pay for this booking")
     result = db.execute(update(Event).where(Event.id == event_id, Event.starts_at > now, Event.seats_available >= body.tickets).values(seats_available=Event.seats_available - body.tickets))
     if result.rowcount != 1: raise HTTPException(409, "Not enough seats available or event has already started")
     db.refresh(event)
@@ -403,16 +596,35 @@ def ticket_qr(ticket_code: str, db: Db, user: UserDep):
 
 @app.post("/api/bookings/{booking_id}/cancel", response_model=BookingOut)
 def cancel_booking(booking_id: int, db: Db, user: UserDep):
-    booking = db.get(Booking, booking_id)
+    booking = db.query(Booking).filter(Booking.id == booking_id).with_for_update().first()
     if not booking: raise HTTPException(404, "Booking not found")
     if booking.user_id != user.id: raise HTTPException(403, "You can only cancel your own bookings")
     if booking.status == "cancelled": raise HTTPException(409, "Booking is already cancelled")
+    if booking.status != "confirmed": raise HTTPException(409, "Only confirmed bookings can be cancelled")
     now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if booking.event.starts_at <= now: raise HTTPException(409, "Bookings can only be cancelled before the event starts")
+    payment = booking.payment
+    refund = None
+    if payment and payment.provider == "stripe":
+        if payment.status != "paid" or not payment.payment_intent_reference:
+            raise HTTPException(409, "A completed Stripe payment is required before cancellation")
+        try:
+            refund = create_stripe_refund(payment_intent=payment.payment_intent_reference,
+                                          booking_id=booking.id,
+                                          idempotency_key=f"booking-cancel-{booking.id}")
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc))
+        except Exception:
+            logger.exception("Stripe refund request failed", extra={"booking_id": booking.id})
+            raise HTTPException(502, "Could not refund the payment. The booking is still active.")
     result = db.execute(update(Booking).where(Booking.id == booking_id, Booking.status == "confirmed", Booking.event_id == Event.id, Event.starts_at > now).values(status="cancelled"))
     if result.rowcount != 1: raise HTTPException(409, "Bookings can only be cancelled before the event starts")
     db.execute(update(Event).where(Event.id == booking.event_id).values(seats_available=Event.seats_available + booking.tickets))
     for ticket in booking.tickets_issued:
         ticket.status = "cancelled"
+    if payment and refund:
+        payment.refund_reference = refund["id"]
+        payment.status = "refunded" if refund["status"] == "succeeded" else "refund_pending"
     record_audit(db, user, "booking.cancelled", "booking", booking.id, {"tickets": booking.tickets})
     queue_notification(db, user.id, "booking.cancelled", {"booking_id": booking.id, "event_name": booking.event.name})
     db.commit(); db.refresh(booking)

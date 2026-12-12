@@ -26,6 +26,9 @@ services:
       FRONTEND_PUBLIC_URL: http://localhost:8080
       EMAIL_DELIVERY: ${EMAIL_DELIVERY:-console}
       PAYMENTS_MODE: ${PAYMENTS_MODE:-demo}
+      PAYMENT_CURRENCY: ${PAYMENT_CURRENCY:-usd}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}
@@ -43,7 +46,18 @@ services:
   notification-worker:
     image: encore-api:local
     environment: *application_environment
-    command: ["sh", "-c", "while true; do python -m app.notification_worker; sleep 15; done"]
+    command: ["python", "-m", "app.operations_worker"]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  database-backup:
+    image: encore-api:local
+    environment: *application_environment
+    command: ["sh", "-c", "while true; do python -m app.database_backup --output /backups/encore-$(date -u +%Y%m%dT%H%M%SZ).dump --keep 7; sleep 86400; done"]
+    volumes:
+      - backup_data:/backups
     depends_on:
       db:
         condition: service_healthy
@@ -61,3 +75,4 @@ services:
 
 volumes:
   postgres_data:
+  backup_data:
