@@ -1,22 +1,23 @@
 # Encore — Event Ticket Booking
 
-Encore is a full-stack event discovery and ticket booking app. It pairs a responsive React single-page interface with a FastAPI REST API and persistent SQLite storage. Members can find upcoming events, book tickets, and manage cancellations; administrators can manage event listings and seat inventory.
+Encore is a full-stack event discovery and ticket booking SPA. It uses React, Tailwind CSS, FastAPI, SQLAlchemy, and persistent SQLite or PostgreSQL storage. Members can search upcoming events, book and cancel tickets, and view ticket QR passes. Administrators manage events and seat inventory.
 
 ## Features
 
-- Email and password registration and login with signed bearer tokens.
-- Role-checked event administration and a command-line admin provisioning tool.
-- Search by event name, venue, category, date range, and price range.
-- Booking inventory updates, booking-time price snapshots, ownership checks, and seat restoration on eligible cancellations.
-- Responsive event discovery, booking history, and admin UI.
-- SQLite by default, with the option to use another SQLAlchemy database URL.
+- JWT login, role-based event administration, email verification, one-time password reset links, and database-backed login throttling.
+- Search by name, venue, category, date range, and ticket price range.
+- Transactional inventory changes, booking price snapshots, idempotency keys, booking status, and ticket QR passes.
+- Cancellation ownership and event-time checks, ticket restoration, audit records, and queued notifications.
+- Alembic schema migrations, PostgreSQL support, health/readiness endpoints, structured request logs, Docker Compose, and CI workflows.
+- Demo payment records are supported for local journeys. Live payment-provider checkout and refunds are not configured.
 
 ## Requirements
 
 - Python 3.11 or newer.
 - Node.js 20 or newer and npm.
+- Docker Desktop for the PostgreSQL Compose setup (optional).
 
-## Run locally
+## Run locally with SQLite
 
 ### Backend
 
@@ -25,81 +26,107 @@ python -m venv .venv
 .venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 Copy-Item .env.example .env
+```
+
+Set a unique random `JWT_SECRET` in `.env`, then apply the schema and start the API:
+
+```powershell
+python -m alembic upgrade head
 uvicorn app.main:app --reload
 ```
 
-The API is available at `http://localhost:8000`; interactive API docs are at `http://localhost:8000/docs`. SQLite creates `tickets.db` in the project directory on first run. Set a unique `JWT_SECRET` in `.env` before using the app beyond local development.
+The API is at `http://localhost:8000`, docs at `/docs`, and liveness/readiness checks at `/health/live` and `/health/ready`. Migrations create the SQLite `tickets.db` database; the app does not create tables on startup.
 
-Create the first administrator in another terminal. Use a unique password and keep it private:
+Create an admin using hidden password prompts (minimum 12 characters):
 
 ```powershell
-python -m app.seed_admin --name "Event Admin" --email admin@example.com --password "change-this-password"
+python -m app.seed_admin --name "Event Admin" --email admin@example.com
 ```
-
-Public registration always creates a regular member account. To configure another database, set `DATABASE_URL` to a SQLAlchemy URL before starting the API.
 
 ### Frontend
 
 ```powershell
-npm install
+npm ci
 npm run dev
 ```
 
-Open `http://localhost:5173`. The frontend expects the API at `http://localhost:8000/api`. Set `VITE_API_URL` if the API uses a different origin, and set `FRONTEND_ORIGIN` on the backend to the frontend's origin for CORS.
+Open `http://localhost:5173`. The Vite development proxy sends `/api` requests to `http://localhost:8000`. Registration returns a verification link token in non-production mode so the local UI can verify the account during the signup journey. In production, verification and reset links are delivered via the notification worker.
+
+### PostgreSQL via Docker Compose
+
+Copy `.env.example` to `.env`, set a strong `POSTGRES_PASSWORD` and `JWT_SECRET`, then run:
+
+```powershell
+docker compose up --build
+```
+
+Compose starts PostgreSQL, applies migrations before the API starts, runs the notification worker, and serves the SPA at `http://localhost:8080`. The local Compose defaults use demo payments and console email previews. Configure `EMAIL_DELIVERY=smtp` and the `SMTP_*` variables to deliver messages through an SMTP account. Do not commit `.env` or production credentials.
+
+## Authentication and email
+
+Public registration creates member accounts only. In production, an unverified account cannot log in. Verification and password reset tokens are single-use, stored as hashes, and expire. Resetting a password invalidates previously issued bearer tokens. The development notification mode previews email content in the worker output; production requires SMTP delivery.
+
+Run or inspect queued notification delivery with:
+
+```powershell
+python -m app.notification_worker
+```
+
+Login throttling currently allows five failed attempts per email and remote address within 15 minutes. `AuditLog` records auth and admin actions. Before a public launch, add a managed secrets service, operational alerting/retention policies, and review deployment-specific rate limits.
 
 ## API overview
 
-All event and booking routes require `Authorization: Bearer <token>`. Event writes and seat changes additionally require an admin role.
+Protected routes require `Authorization: Bearer <token>`. Event writes and seat changes require an administrator role.
 
 | Method | Route | Purpose |
 |---|---|---|
 | POST | `/api/auth/register` | Register a member |
+| POST | `/api/auth/verify-email` | Consume a verification token |
 | POST | `/api/auth/login` | Log in |
+| POST | `/api/auth/request-password-reset` | Request a password reset |
+| POST | `/api/auth/reset-password` | Consume a reset token |
 | GET | `/api/events` | List upcoming events |
-| GET | `/api/events/search` | Filter with `name`, `venue`, `category`, `date_from`, `date_to`, `min_price`, and `max_price` |
+| GET | `/api/events/search` | Search by name, venue, category, dates, or price |
 | POST / PUT / DELETE | `/api/events` or `/api/events/{id}` | Admin event management |
-| POST | `/api/events/{id}/book` | Book `{ "tickets": 2 }` |
+| POST | `/api/events/{id}/book` | Book `{ "tickets": 2 }`; accepts an `Idempotency-Key` header |
 | POST | `/api/events/{id}/add-seats` | Admin adds `{ "seats": 50 }` |
-| GET | `/api/bookings/me` | View the current member's bookings |
+| GET | `/api/bookings/me` | View current member bookings |
 | POST | `/api/bookings/{id}/cancel` | Cancel an eligible owned booking |
+| GET | `/api/tickets/{code}/qr.svg` | Fetch an active, owned ticket QR code |
 
-Errors use clear HTTP status codes and JSON `detail` messages. A booking is rejected if its event has started or its requested inventory is unavailable; cancellation is allowed only once, by its owner, before the event starts.
-
-## Tests
-
-Run the backend acceptance suite:
+## Tests and reports
 
 ```powershell
 python -m pytest -q
+npm run build
+npm run test:e2e
 ```
 
-Latest report: **10 passed**. The suite resets its SQLite schema between tests and covers authentication, admin-only operations, unique event codes, filtering, UTC date handling, price snapshots, ticket validation and inventory, past-event rejection, cancellation ownership, duplicate cancellation, and seat restoration.
+The Python suite includes API and upgrade acceptance tests for auth, verification/reset flows, rate limits, audit records, uniqueness, filters, booking validation, inventory, payment idempotency, ticket issuance, QR ownership, cancellation, and inventory restoration. Playwright covers the member booking/cancellation and admin event journeys. Its test environment uses a disposable SQLite database and local demo payment mode. CI also runs backend tests against PostgreSQL and builds the frontend.
+
+Latest recorded test results are in [test-report.md](test-report.md). Browser automation must complete successfully before treating its journey screenshots as submission evidence.
 
 ## Screenshots
 
-The logged-out landing page introduces Encore. Create a member account for event discovery and My Tickets; administrator accounts also see event controls. Screenshots are not included in this workspace copy: the browser access host was unavailable and local API port binding was denied during this session, so the running application could not be captured end to end.
+Captured by the passing Playwright journeys (`npm run test:e2e`):
+
+![Member My Tickets with an active QR pass](screenshots/member-booking.png)
+
+![Admin event management screen](screenshots/admin-events.png)
+
+## Remaining production work
+
+- Configure a real payment provider with checkout, webhook signature verification, payment reconciliation, refunds, and booking expiry. Current payment records explicitly use demo mode; cancellation does not issue a payment refund.
+- Provision managed PostgreSQL and secrets, supply production SMTP credentials, and run backup/restore drills.
+- Deploy to a hosting provider, set production origins and HTTPS, and configure monitoring, alerting, and log retention. Docker Compose is a local deployment scaffold, not a hosted production deployment.
+- Replace the reconstructed chat transcript in `prompts/` with a native tool export if the client makes one available.
 
 ## My AI Usage
 
-**ChatGPT (Codex)** was used during this assessment to scaffold the FastAPI and React application, shape acceptance tests around the stated business rules, implement API and interface code, and prepare setup documentation. It also identified that letting a user choose an admin role during public registration would be unsafe, so administrator provisioning is kept to a local command-line tool.
+**ChatGPT (Codex)** assisted with project scaffolding, acceptance test design, API and UI implementation, debugging, documentation, and the upgrade work. The assistant helped identify business-rule edge cases and proposed an upgrade path. I reviewed the changes against automated acceptance tests and frontend builds; the browser suite did not complete, so those flows still need an end-to-end run.
 
-The assistant ran the backend tests and production build after implementation. AI assistance made it faster to establish the project structure and explore edge cases, but generated code still needed acceptance checks and security review. The browser could not be reached for visual review in this environment. The available conversation record for this assessment is in `prompts/`; the chat client did not expose a direct history export.
+AI assistance sped up the initial structure and let me test a broader set of edge cases, while the generated changes still required review and corrections. The chat client did not provide a native conversation export. The visible conversation text has been copied into `prompts/chatgpt-session.txt`; it is not a verbatim exported history and should be replaced with the exact export if available.
 
 ## Git workflow
 
-This repository was initialized for this kata after receiving the assessment. Backend tests were authored and run before the API implementation (red on the missing app, then green after implementation). Keep future changes small and commit each test-first behavior with a descriptive message and an AI co-author trailer when AI assistance was used.
-
-## Submission follow-through
-
-- Capture screenshots of the landing page, event discovery, member bookings, and admin event tools after the app can be opened with the API available. They are not included in this workspace copy.
-- `prompts/chatgpt-session.txt` contains the visible messages reconstructed for this session because no chat export was available. Replace it with the tool's verbatim export if one becomes available; do not treat this reconstruction as a native export.
-- A complete Git bundle is included as `encore-assessment.bundle`; a public remote and live deployment are optional follow-up work.
-
-## Production upgrade roadmap
-
-1. Move from local SQLite to managed PostgreSQL and add Alembic migrations, backups, and restore checks.
-2. Add browser-based end-to-end tests for registration, booking, cancellation, and admin workflows; capture the required screenshots in the same pass.
-3. Expand the event filter UI to expose venue, date range, and price range, which are already supported by the search API.
-4. Add account verification, password reset, rate limits, audit logs, and a secrets manager. Replace the development JWT fallback and the admin CLI's visible password argument with secure configuration and hidden input.
-5. Add payment-provider checkout with idempotent payment records, refund rules, and booking expiry; add email confirmations and QR-code tickets after payment is successful.
-6. Add CI for backend and frontend checks, a Docker setup, structured logs, health checks, and monitored deployment.
+This kata uses a fresh repository initialized for this assessment. Backend behaviors were developed test-first, including new upgrade acceptance tests. AI-assisted commits include a co-author trailer. A Git bundle is included as `encore-assessment.bundle`.

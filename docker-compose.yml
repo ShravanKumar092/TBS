@@ -1,0 +1,63 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: encore
+      POSTGRES_USER: encore
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U encore -d encore"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    image: encore-api:local
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    environment: &application_environment
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      DATABASE_URL: postgresql+psycopg://encore:${POSTGRES_PASSWORD}@db:5432/encore
+      FRONTEND_ORIGINS: http://localhost:8080
+      FRONTEND_PUBLIC_URL: http://localhost:8080
+      EMAIL_DELIVERY: ${EMAIL_DELIVERY:-console}
+      PAYMENTS_MODE: ${PAYMENTS_MODE:-demo}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  notification-worker:
+    image: encore-api:local
+    environment: *application_environment
+    command: ["sh", "-c", "while true; do python -m app.notification_worker; sleep 15; done"]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    ports:
+      - "8080:80"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  postgres_data:

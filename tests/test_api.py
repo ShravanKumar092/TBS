@@ -25,12 +25,17 @@ def client():
 def register(client, email="guest@example.com", role="user"):
     response = client.post("/api/auth/register", json={"name": "Guest", "email": email, "password": "secret123"})
     assert response.status_code == 201
+    verification_token = response.json().get("verification_token")
+    if verification_token:
+        assert client.post("/api/auth/verify-email", json={"token": verification_token}).status_code == 200
+    else:
+        raise AssertionError("Test environment should expose its verification token")
     if role == "admin":
         with SessionLocal() as db:
             db.query(User).filter(User.email == email).update({"role": "admin"})
             db.commit()
         return client.post("/api/auth/login", json={"email": email, "password": "secret123"}).json()["access_token"]
-    return response.json()["access_token"]
+    return client.post("/api/auth/login", json={"email": email, "password": "secret123"}).json()["access_token"]
 
 
 def auth(token):

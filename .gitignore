@@ -2,9 +2,14 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 *.db
+*.db-shm
+*.db-wal
 .venv/
 node_modules/
 dist/
+e2e.db
+playwright-report/
+test-results/
 .git/
 .git-kata/
 *.bundle
