@@ -148,7 +148,7 @@ Captured by the passing Playwright journeys:
 
 - Add Stripe test/live keys and webhook configuration to a secret manager, then verify transactions against the account. Code is integrated; this workspace has no Stripe account credentials.
 - Provision managed PostgreSQL, SMTP, secret storage, offsite backups, and provider-side monitoring. Docker Compose is a local scaffold, not a hosted production deployment.
-- Publish the Git bundle to a public GitHub repository or import it into a connected Git provider to deploy the Render Blueprint. The checkout has no remote and this workspace has no repository-creation or Render account connection.
+- The project is published at [github.com/ShravanKumar092/TBS](https://github.com/ShravanKumar092/TBS). The Render blueprint is ready to import, but this workspace has no Render account connection, so hosted provisioning and production secret configuration remain outstanding.
 - Request a ChatGPT account data export from Settings → Data Controls → Export Data. When the archive is ready, replace `prompts/chatgpt-session.txt` with the exact exported conversation artifact. The current file is a reconstruction, not a native export.
 
 ## My AI Usage
